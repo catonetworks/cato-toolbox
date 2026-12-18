@@ -43,7 +43,7 @@ python CollectEvents.py --continuous 30
 
 Batches are exported in order. After a recoverable error, the collector discards any prefetched batch and retries from the last successful marker. Use `--error-retry SECONDS` to set the retry delay, which defaults to 180 seconds. File output and SQLite write failures stop the process. An explicit `--marker` sets the starting position for the first cycle. If `--max-records` is reached, the next cycle retries from that cycle's starting marker because a page may have been cut short.
 
-Ctrl+C, SIGTERM, and Windows shutdown notifications stop new collection and let an active export finish. The collector saves the marker after successful delivery and re-fetches any pending batch on restart. If the operating system ends the process before the export finishes, collection resumes from the last saved marker.
+Ctrl+C, SIGTERM (sent by `systemctl stop` by default), and Windows shutdown notifications interrupt retry and polling waits. The collector stops new collection, lets an active export finish, and removes the run lock before exiting. The collector saves the marker after successful delivery and re-fetches any pending batch on restart. If the operating system ends the process before the export finishes, collection resumes from the last saved marker.
 
 ### Run multiple collectors
 
@@ -213,15 +213,10 @@ Raw TCP sends one UTF-8 JSON event per line.
 
 ### Verbosity
 
-`--verbose [LEVEL]` uses `VERBOSE` as its environment default. Bare `--verbose` selects level 1.
+| Option | Environment | Default | What it does |
+| --- | --- | --- | --- |
+| `--verbose [LEVEL]` | `VERBOSE` | `0` | Sets diagnostic output. Level `0` shows regular output and the run summary. Level `1` adds progress on stdout. Level `2` adds Cato API request and HTTP response summaries on stderr. Level `3` adds full request and response bodies on stderr. Bare `--verbose` or `VERBOSE=true` selects level `1`. |
 
-| Option | Detail |
-| --- | --- |
-| `--verbose 0` | Default. Output and run summary. |
-| `--verbose 1` | Progress on stdout, including database maintenance, pagination, and retries. |
-| `--verbose 2` | Also logs Cato API request details and HTTP response summaries to stderr. |
-| `--verbose 3` | Also logs the full Cato API request and response bodies to stderr. |
-
-Set `VERBOSE=0`, `1`, `2`, or `3` in the environment or `.env`. `VERBOSE=true` also selects level 1. Level 3 includes raw event data. API credentials sent in request headers are excluded from the diagnostic output.
+Level `3` includes raw event data. API credentials sent in request headers are excluded from the diagnostic output.
 
 

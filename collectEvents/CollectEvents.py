@@ -20,6 +20,7 @@ import http.client
 import json
 import os
 import re
+import select
 import signal
 import socket
 import sqlite3
@@ -935,22 +936,29 @@ class RunLock:
                 "Use --force-unlock only after verifying no run is active."
             ) from exc
 
-        payload = {
-            "pid": os.getpid(),
-            "started_at_utc": utc_now(),
-        }
-        os.write(self.fd, json.dumps(payload, indent=2).encode("utf-8"))
-        os.fsync(self.fd)
+        try:
+            payload = {
+                "pid": os.getpid(),
+                "started_at_utc": utc_now(),
+            }
+            os.write(self.fd, json.dumps(payload, indent=2).encode("utf-8"))
+            os.fsync(self.fd)
+        except BaseException:
+            self._release()
+            raise
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if self.fd is not None:
-            os.close(self.fd)
-            self.fd = None
+        self._release()
+
+    def _release(self) -> None:
+        if self.fd is None:
+            return
         try:
-            self.path.unlink()
-        except FileNotFoundError:
-            pass
+            os.close(self.fd)
+        finally:
+            self.fd = None
+            self.path.unlink(missing_ok=True)
 
 
 class StateStore:
@@ -2244,21 +2252,30 @@ def is_datagram_too_large(exc: OSError) -> bool:
 
 
 class StopRequested(Exception):
-    def __init__(self, exit_code: int):
-        self.exit_code = exit_code
+    def __init__(self, signum: int):
+        self.signum = signum
 
 
 class Shutdown:
     def __init__(self) -> None:
-        self.exit_code = 0
+        self.signum: int | None = None
+        self._wake_reader, self._wake_writer = socket.socketpair()
+        self._wake_writer.setblocking(False)
 
-    def request(self, exit_code: int) -> None:
-        # The Python signal handler only sets a flag. Cleanup runs outside the handler.
-        self.exit_code = self.exit_code or exit_code
+    def close(self) -> None:
+        with self._wake_reader, self._wake_writer:
+            pass
+
+    def request(self, signum: int) -> None:
+        if self.signum is not None:
+            return
+        self.signum = signum
+        # Wake the wait without taking a lock or raising from the signal handler.
+        self._wake_writer.send(b"\0")
 
     def check(self) -> None:
-        if self.exit_code:
-            raise StopRequested(self.exit_code)
+        if self.signum is not None:
+            raise StopRequested(self.signum)
 
     def wait(self, seconds: float) -> None:
         deadline = time.monotonic() + seconds
@@ -2267,7 +2284,9 @@ class Shutdown:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            time.sleep(min(remaining, 0.25))
+            # Windows console signals may be dispatched by Python only after select returns.
+            timeout = min(remaining, 0.25) if os.name == "nt" else remaining
+            select.select([self._wake_reader], [], [], timeout)
 
 
 @contextmanager
@@ -2275,7 +2294,7 @@ def shutdown_listeners(shutdown: Shutdown) -> Iterator[None]:
     previous = {}
 
     def handle_signal(signum: int, _frame: object) -> None:
-        shutdown.request(128 + signum)
+        shutdown.request(signum)
 
     try:
         if current_thread() is main_thread():
@@ -2341,7 +2360,7 @@ def windows_session_listener(shutdown: Shutdown) -> Iterator[None]:
     def handle_console(event):
         if event not in console_close_events:
             return False
-        shutdown.request(128 + signal.SIGTERM)
+        shutdown.request(signal.SIGTERM)
         finished.wait()
         return True
 
@@ -2350,7 +2369,7 @@ def windows_session_listener(shutdown: Shutdown) -> Iterator[None]:
         if message == wm_queryendsession:
             return 1
         if message == wm_endsession and wparam:
-            shutdown.request(128 + signal.SIGTERM)
+            shutdown.request(signal.SIGTERM)
             finished.wait()
             return 0
         if message == wm_destroy:
@@ -2433,6 +2452,7 @@ def process_batch(config: Config, store: StateStore, fetch_result: FetchResult) 
 
 
 def wait_after_error(config: Config, shutdown: Shutdown, error: BaseException) -> None:
+    shutdown.check()
     write_console(f"ERROR: {error}", sys.stderr)
     write_console(f"Retrying in {config.error_retry} seconds.", sys.stderr)
     shutdown.wait(config.error_retry)
@@ -2514,8 +2534,7 @@ def main(argv: list[str] | None = None) -> int:
             if not cli_args:
                 parser.print_help()
             raise
-        shutdown = Shutdown()
-        with shutdown_listeners(shutdown):
+        with closing(Shutdown()) as shutdown, shutdown_listeners(shutdown):
             if args.run_checks:
                 passed = run_startup_checks(config, shutdown, report=True)
                 shutdown.check()
@@ -2554,7 +2573,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except StopRequested as exc:
         print("Collection stopped.", file=sys.stderr)
-        return exc.exit_code
+        return 0 if exc.signum == signal.SIGTERM else 128 + exc.signum
     except KeyboardInterrupt:
         print("Collection stopped.", file=sys.stderr)
         return 130
